@@ -1,48 +1,73 @@
-# Test Effort Estimation Tool — Docker Compose
+# PRESTO v4 — Docker Compose
 #
 # Usage:
-#   docker-compose up -d                         # SQLite mode (default)
-#   docker-compose --profile mysql up -d         # With MySQL backend
+#   docker compose up -d                        # SQLite (default), data in the app_data volume
+#   docker compose --profile mysql up -d        # with MySQL (set DB_URL, see below)
+#   docker compose exec app entrypoint.sh manage create_admin   # first admin account
 #
-# HTTPS access (via nginx reverse proxy):
-#   https://<hostname>:8444  → Streamlit UI
-#   https://<hostname>:8445  → NiceGUI UI (recommended)
-#   Both ports also proxy /api/* to the FastAPI backend.
+# HTTPS access (nginx reverse proxy, certificates from /data/certs):
+#   https://<hostname>:8445  → PRESTO (web UI + /api)
+#   https://<hostname>:8000  → same app (API clients / webhooks configured for v3)
+#   https://<hostname>:8444  → redirects to :8445 (old v3 bookmarks)
 #
-# Environment variables (override via .env or shell exports):
-#   DB_TYPE                  sqlite | mysql  (default: sqlite)
-#   DB_URL                   SQLAlchemy URL  (default: sqlite:////app/data/estimation.db)
-#   MYSQL_ROOT_PASSWORD      (default: estimation_secret)
-#   MYSQL_DATABASE           (default: estimation)
-#   MYSQL_USER               (default: estimation)
-#   MYSQL_PASSWORD           (default: estimation_pass)
+# Environment variables (override via .env or shell exports) — full list in v4/docs/DEPLOYMENT.md:
+#   ALLOWED_HOSTS            comma-separated host names users type in the browser   (required)
+#   CSRF_TRUSTED_ORIGINS     https://<host>:8445,https://<host>:8000                (required behind nginx)
+#   DJANGO_SECRET_KEY        optional; generated once into the data volume if unset
+#   DB_URL                   default sqlite:////app/data/estimation.db
+#                            MySQL: mysql://estimation:estimation_pass@mysql:3306/estimation
+#   APP_VERSION              shown in the sidebar footer (CI sets it at build time)
+#   MYSQL_*                  credentials for the optional mysql service
+
+x-app-env: &app-env
+  ALLOWED_HOSTS: ${ALLOWED_HOSTS:-localhost,127.0.0.1}
+  CSRF_TRUSTED_ORIGINS: ${CSRF_TRUSTED_ORIGINS:-https://localhost:8445,https://localhost:8000}
+  DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:-}
+  DB_URL: ${DB_URL:-sqlite:////app/data/estimation.db}
+  SECURE_COOKIES: "1"
+  SECURE_HSTS_SECONDS: ${SECURE_HSTS_SECONDS:-0}
+  no_proxy: localhost,127.0.0.1,.corp.idemia.com,.intranet
+  NO_PROXY: localhost,127.0.0.1,.corp.idemia.com,.intranet
+  REQUESTS_CA_BUNDLE: /etc/ssl/certs/ca-certificates.crt
+
+x-app-volumes: &app-volumes
+  - app_data:/app/data
+  - /data/certs/i2j6xxx2v000x-ca.crt:/usr/local/share/ca-certificates/corp-ca.crt:ro
 
 services:
   app:
     build: .
-    environment:
-      - DB_TYPE=${DB_TYPE:-sqlite}
-      - DB_URL=${DB_URL:-sqlite:////app/data/estimation.db}
-      - API_URL=http://localhost:8000/api
-      - no_proxy=localhost,127.0.0.1,.corp.idemia.com,.intranet
-      - NO_PROXY=localhost,127.0.0.1,.corp.idemia.com,.intranet
-      - REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
-    volumes:
-      - app_data:/app/data
-      - /data/certs/i2j6xxx2v000x-ca.crt:/usr/local/share/ca-certificates/corp-ca.crt:ro
-    entrypoint: ["/bin/bash", "-c", "update-ca-certificates 2>/dev/null; exec /app/entrypoint.sh"]
+    image: presto:latest
+    command: ["web"]
+    environment: *app-env
+    volumes: *app-volumes
+    # Trust the corporate CA (LDAP / Redmine / OIDC over TLS), then hand over to the image entrypoint.
+    entrypoint: ["/bin/bash", "-c", "update-ca-certificates >/dev/null 2>&1; exec /usr/local/bin/entrypoint.sh \"$$@\"", "--"]
     restart: unless-stopped
     depends_on:
       mysql:
         condition: service_healthy
         required: false
 
+  # Redmine polling loop (replaces the v3 in-process scheduler). Idle when Redmine is disabled.
+  scheduler:
+    image: presto:latest
+    command: ["scheduler"]
+    healthcheck:
+      disable: true     # no HTTP server in this container
+    environment: *app-env
+    volumes: *app-volumes
+    entrypoint: ["/bin/bash", "-c", "update-ca-certificates >/dev/null 2>&1; exec /usr/local/bin/entrypoint.sh \"$$@\"", "--"]
+    restart: unless-stopped
+    depends_on:
+      - app
+
   nginx:
-    image: nginx:latest
+    image: nginx:1.27
     ports:
-      - "8000:8000"   # Backend API (webhooks / external integrations)
-      - "8444:8444"   # Streamlit UI
-      - "8445:8445"   # NiceGUI UI (recommended)
+      - "8445:8445"   # PRESTO
+      - "8000:8000"   # PRESTO (API clients / webhooks)
+      - "8444:8444"   # redirect to 8445
     volumes:
       - /data/certs:/etc/nginx/certs:ro
       - ./nginx.conf:/etc/nginx/nginx.conf:ro
@@ -57,8 +82,7 @@ services:
       MYSQL_DATABASE: ${MYSQL_DATABASE:-estimation}
       MYSQL_USER: ${MYSQL_USER:-estimation}
       MYSQL_PASSWORD: ${MYSQL_PASSWORD:-estimation_pass}
-    ports:
-      - "3306:3306"
+    command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_unicode_ci"]
     volumes:
       - mysql_data:/var/lib/mysql
     healthcheck:

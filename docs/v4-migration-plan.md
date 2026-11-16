@@ -623,7 +623,7 @@ Total target: ≥ 299 tests before Phase 8, with the parity checklist as the man
 
 | File | Change |
 |------|--------|
-| `Dockerfile` | One Python stage; `pip install .`; entrypoint: `migrate` → `ensure_defaults` → `collectstatic --noinput` → `uvicorn presto.asgi:application --host 0.0.0.0 --port 8000 [--ssl-*]`. Expose 8000 only. Health check unchanged (`/api/healthcheck`). Corporate PyPI mirror args unchanged. |
+| `Dockerfile` | One Python stage; `pip install .`; entrypoint: `migrate` → `ensure_defaults` → `collectstatic --noinput` → `uvicorn presto.asgi:application --host 0.0.0.0 --port 8000 [--ssl-*]` (as built: gunicorn + WhiteNoise, collectstatic at build time; see Phase 7 log). Expose 8000 only. Health check unchanged (`/api/healthcheck`). Corporate PyPI mirror args unchanged. |
 | `docker-compose.yml` | `app`, `scheduler` (same image, `command: python manage.py sync_redmine --loop`), `mysql` profile, `nginx`. Remove 8501/8502 mappings. |
 | `nginx.conf` | Single server block; `location /` → `app:8000`; drop WebSocket upgrade headers; add `client_max_body_size` for attachment uploads. |
 | `Jenkinsfile` | Test stage: `docker run --rm --entrypoint sh presto:test -lc 'pytest -q'`; add `python manage.py check --deploy`. Everything else (packaging, staging copy, Harbor push, `APP_VERSION`) unchanged. |
@@ -694,12 +694,12 @@ Parallelisation: Phases 3–4 can start once Phase 1 models exist, overlapping P
 | D4 | Ship Django admin? | **No.** All admin features live in the app | No `django.contrib.admin` (§4.9); admin parity in §5.4 |
 | D6 | Where is theme preference stored? | **Per user in the DB, browser as fallback** | `users.theme_preference` column (§4.8) |
 | D7 | Is there a production v3 database to migrate? | **No.** v3 is not rolled out yet | Production-copy rehearsal dropped as a gate; Path A/B kept for staging or pilot data (§10) |
+| D3 | Direct TLS in the app server, or only at nginx? | **Both** (default from §16.2) | nginx terminates TLS; gunicorn serves HTTPS itself when `SSL_CERTFILE`/`SSL_KEYFILE` are set (`v4/docs/DEPLOYMENT.md` §6) |
 
 ### 16.2 Still open
 
 | # | Question | Needed by | Default if unanswered |
 |---|----------|-----------|------------------------|
-| D3 | Keep direct TLS in uvicorn, or terminate only at nginx? | Phase 7 | Keep both, as v3 does |
 | D5 | Streamlit and desktop retirement: who needs notice? | Phase 7 | Announce at Phase 7 staging |
 
 ---
@@ -881,3 +881,36 @@ Intentional differences from v3:
 - New notifications page (v3 had only the bell, capped at 50).
 
 Next: Phase 7 (Docker image, compose, nginx, CI) and Phase 8 (remove v3 code, move v4 to the repository root, release 4.0.0).
+
+### Phase 7 — done (2026-11-16)
+
+PRESTO v4 now ships as one Docker image behind nginx. Guide: `v4/docs/DEPLOYMENT.md`.
+
+| File | Delivered |
+|------|-----------|
+| `Dockerfile` | Installs `v4[dev,mysql]`, collects static files at build time, runs as `web` / `scheduler` / `manage`; health check on `/api/healthcheck`; corporate base image and PyPI mirror kept as defaults; new `BUILD_DEPS` arg (empty skips apt) |
+| `v4/docker/entrypoint.sh` | `migrate --fake-initial` → `seed` → gunicorn (3 workers × 4 threads, optional direct TLS); secret key generated once into the data volume when not set |
+| `docker-compose.yml` | `app`, `scheduler` (Redmine loop), `nginx`, optional `mysql`; corporate proxy and CA settings kept; Django host/CSRF/cookie variables |
+| `nginx.conf` | 8445 (main) and 8000 (API, v3 port) proxy to the app with `Host` + `X-Forwarded-Proto`; 8444 redirects to 8445; 50 MB uploads; 300 s timeouts; no WebSocket blocks |
+| `Jenkinsfile` | Test stage runs v4 pytest and `check --deploy --fail-level WARNING` in the image; v3 folders left out of the build context |
+| Settings | WhiteNoise (hashed, compressed, immutable caching), gunicorn instead of uvicorn, file cache shared by the gunicorn workers, SQLite busy timeout 20 s, optional HSTS / SSL redirect |
+
+Verification:
+
+- Host suite: 1,411 passed. Inside the image: 1,403 passed, 8 skipped (they compare with the v3 code in `backend/`, which is not in the image). `check --deploy` in the image: no issues.
+- Container run: healthy; sign-in with CSRF; all 34 URLs linked from the home page (pages and assets) return 200; secret key and sessions survive a restart; second start skips seeding.
+- MySQL 8 container: migrations, seeding, sign-in and every sidebar page (23) work. Two MySQL-only system-check warnings are silenced with the reason in settings.
+- Through nginx with a self-signed certificate: sign-in, `Secure` cookies, 8444 → 8445 redirect keeps the path, static files gzip-encoded with one-year immutable caching.
+- Direct TLS mode (`SSL_CERTFILE`/`SSL_KEYFILE`) healthy.
+- A v3-created database mounted into the container is adopted (initial migrations faked, theme column added) and the v3 admin signs in.
+
+Fixed during this phase:
+
+- The image's `DJANGO_SETTINGS_MODULE` overrode the test settings in pytest (removed; `manage.py`/`wsgi.py` default to production settings).
+- The health check called `127.0.0.1`, which Django rejects when `ALLOWED_HOSTS` lists only the public name; it now sends the first allowed host.
+- nginx added a second `Cache-Control` to static files; WhiteNoise's own headers are used.
+- The OpenAPI coverage test read `docs/`, which is not in the image; the spec is now a test fixture.
+
+Not verified here (no access from this environment): building with the corporate base image and Nexus mirror, and the Jenkins run on the staging host. Run the Jenkins job once before the Phase 8 cutover.
+
+Next: Phase 8 (remove v3 code, move v4 to the repository root, release 4.0.0).

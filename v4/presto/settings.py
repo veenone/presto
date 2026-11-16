@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import tempfile
 from pathlib import Path
 
 from .db import database_config
@@ -54,6 +55,7 @@ INSTALLED_APPS = [
 
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
+    "whitenoise.middleware.WhiteNoiseMiddleware",  # static files, compressed, far-future cache headers
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
@@ -99,12 +101,27 @@ USE_I18N = False
 STATIC_URL = "static/"
 STATIC_ROOT = BASE_DIR / "staticfiles"
 STATICFILES_DIRS = [BASE_DIR / "static"]
+STORAGES = {
+    "default": {"BACKEND": "django.core.files.storage.FileSystemStorage"},
+    # Hashed file names (cache busting) + gzip/brotli copies, built by `collectstatic`.
+    "staticfiles": {"BACKEND": "whitenoise.storage.CompressedManifestStaticFilesStorage"},
+}
+WHITENOISE_MANIFEST_STRICT = False  # a missing file degrades to its plain name instead of a 500
 MEDIA_URL = "media/"
 MEDIA_ROOT = Path(os.environ.get("MEDIA_ROOT") or BASE_DIR / "data")
 # Branding uploads (logo), served at /api/static/uploads/ as in v3.
 UPLOADS_DIR = Path(os.environ.get("UPLOADS_DIR") or MEDIA_ROOT / "uploads")
 # Request attachments: <ATTACHMENTS_DIR>/<request number>/<file>, as in v3.
 ATTACHMENTS_DIR = Path(os.environ.get("ATTACHMENTS_DIR") or MEDIA_ROOT / "attachments")
+
+# File cache shared by all gunicorn workers in the container, so a refresh in one
+# worker is seen by all (external asset lists). Kept outside MEDIA_ROOT; not persisted.
+CACHES = {
+    "default": {
+        "BACKEND": "django.core.cache.backends.filebased.FileBasedCache",
+        "LOCATION": os.environ.get("CACHE_DIR") or str(Path(tempfile.gettempdir()) / "presto-cache"),
+    }
+}
 
 # Seed data shared with v3 until v4 replaces it at the repo root.
 SEED_DATA_PATH = Path(os.environ.get("SEED_DATA_PATH") or REPO_DIR / "data" / "seed_data.json")
@@ -114,6 +131,18 @@ LOGIN_REDIRECT_URL = "/"
 SESSION_COOKIE_HTTPONLY = True
 SESSION_COOKIE_AGE = int(os.environ.get("SESSION_COOKIE_AGE", 60 * 60 * 12))  # 12 h
 SESSION_COOKIE_SECURE = _env_bool("SECURE_COOKIES", False)
+# HTTPS is normally terminated by nginx (decision D3). These are opt-in for direct TLS setups.
+SECURE_SSL_REDIRECT = _env_bool("SECURE_SSL_REDIRECT", False)
+SECURE_HSTS_SECONDS = int(os.environ.get("SECURE_HSTS_SECONDS", "0"))
+# `check --deploy` warns about the two settings above; they are deliberate (see docs/DEPLOYMENT.md).
+SILENCED_SYSTEM_CHECKS = [
+    "security.W004",
+    "security.W008",
+    # MySQL only. W003: the 512-char unique refresh_token fits MySQL 8's 3072-byte InnoDB key limit.
+    # W036: global-feature (name, category) uniqueness is also enforced in apps.catalog.services.
+    "mysql.W003",
+    "models.W036",
+]
 CSRF_COOKIE_SECURE = SESSION_COOKIE_SECURE
 CSRF_FAILURE_VIEW = "apps.web.views.csrf_failure"
 SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")

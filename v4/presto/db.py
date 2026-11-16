@@ -19,6 +19,8 @@ import dj_database_url
 SQLITE_OPTIONS = {
     # v3 ran SQLite in WAL mode; keep it so readers never block the writer.
     "init_command": "PRAGMA journal_mode=WAL;",
+    # Wait for a lock instead of failing when several workers write at once.
+    "timeout": 20,
 }
 
 

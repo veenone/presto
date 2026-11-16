@@ -1,6 +1,6 @@
 // PRESTO (Test Effort Estimation Tool) CI/CD pipeline.
-// Builds a single image containing the FastAPI backend + NiceGUI and Streamlit
-// frontends, runs the pytest suite inside the built image, then pushes to Harbor.
+// Builds the PRESTO v4 image (Django + htmx web app, gunicorn), runs the pytest
+// suite and Django's deployment checks inside the built image, then pushes to Harbor.
 // Runs on either a Windows agent (PuTTY plink/pscp) or a Linux agent
 // (openssh-client + sshpass). Each shell-driven stage branches on isUnix();
 // the commands executed on the staging host are identical for both.
@@ -98,6 +98,9 @@ pipeline {
                                     --exclude=".nicegui" \\
                                     --exclude="node_modules" \\
                                     --exclude="frontend_desktop" \\
+                                    --exclude="frontend_nicegui" \\
+                                    --exclude="frontend_web" \\
+                                    --exclude="backend" \\
                                     --exclude="docs" \\
                                     --exclude="sample" \\
                                     --exclude="*.whl" \\
@@ -137,6 +140,9 @@ pipeline {
                                     --exclude=".nicegui" `
                                     --exclude="node_modules" `
                                     --exclude="frontend_desktop" `
+                                    --exclude="frontend_nicegui" `
+                                    --exclude="frontend_web" `
+                                    --exclude="backend" `
                                     --exclude="docs" `
                                     --exclude="sample" `
                                     --exclude="*.whl" `
@@ -290,8 +296,9 @@ DOCKER_BUILDKIT=0 docker build --network=host --add-host $PIP_TRUSTED_HOST:$NEXU
                                 if (isUnix()) {
                                     // Run the pytest suite inside the BUILT image. Test deps (the
                                     // [dev] extra) are baked in at build time, so this runs OFFLINE —
-                                    // no runtime pip install. --entrypoint sh bypasses the multi-process
-                                    // prod entrypoint (uvicorn + Streamlit + NiceGUI).
+                                    // no runtime pip install. --entrypoint sh bypasses the web entrypoint
+                                    // (migrate + gunicorn). The second command runs `check --deploy`
+                                    // with production-like settings and fails on any warning.
                                     //
                                     // No env file needed: each test builds its own isolated, throwaway
                                     // SQLite database via fixtures, so no external DB/secrets are required.
@@ -300,14 +307,16 @@ DOCKER_BUILDKIT=0 docker build --network=host --add-host $PIP_TRUSTED_HOST:$NEXU
                                         echo "Running pytest in presto:test on $SSH_USER@$SSH_HOST"
                                         export SSHPASS="$SSH_PASS"
                                         REMOTE_CMD="set -e
-docker run --rm --entrypoint sh presto:test -lc 'cd /app/backend && python -m pytest -q'"
+docker run --rm --entrypoint sh presto:test -lc 'cd /app && python -m pytest -q -p no:cacheprovider'
+docker run --rm -e DJANGO_SECRET_KEY=ci-deploy-check-0123456789abcdefghijklmnopqrstuvwxyz0123456789 -e SECURE_COOKIES=1 -e ALLOWED_HOSTS=presto.ci presto:test manage check --deploy --fail-level WARNING"
                                         sshpass -e ssh -o StrictHostKeyChecking=accept-new "$SSH_USER@$SSH_HOST" "$REMOTE_CMD"
                                     '''
                                 } else {
                                     powershell '''
                                         Write-Host "Running pytest in presto:test on $env:SSH_USER@$env:SSH_HOST"
                                         $remoteCmd = "set -e; " +
-                                        "docker run --rm --entrypoint sh presto:test -lc 'cd /app/backend && python -m pytest -q'"
+                                        "docker run --rm --entrypoint sh presto:test -lc 'cd /app && python -m pytest -q -p no:cacheprovider'; " +
+                                        "docker run --rm -e DJANGO_SECRET_KEY=ci-deploy-check-0123456789abcdefghijklmnopqrstuvwxyz0123456789 -e SECURE_COOKIES=1 -e ALLOWED_HOSTS=presto.ci presto:test manage check --deploy --fail-level WARNING"
                                         $plinkArgs = @('-ssh', '-batch', '-pw', $env:SSH_PASS)
                                         if ($env:SSH_HOSTKEY) { $plinkArgs = @('-hostkey', $env:SSH_HOSTKEY) + $plinkArgs }
                                         & "$env:PLINK" @plinkArgs "$env:SSH_USER@$env:SSH_HOST" "$remoteCmd"

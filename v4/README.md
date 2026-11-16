@@ -61,6 +61,13 @@ python manage.py ensure_defaults
 | `SEED_DATA_PATH` | `../data/seed_data.json` | Seed catalog file |
 | `SECURE_COOKIES` | `0` | Set to `1` behind HTTPS so session and CSRF cookies are `Secure` |
 | `SESSION_COOKIE_AGE` | `43200` | Web session lifetime in seconds (12 h) |
+| `SECURE_HSTS_SECONDS` | `0` | HSTS max-age; set once HTTPS is permanent |
+| `SECURE_SSL_REDIRECT` | `0` | Redirect HTTP to HTTPS in Django (not needed behind nginx) |
+| `MEDIA_ROOT` | `v4/data` | Uploads and attachments (`UPLOADS_DIR`, `ATTACHMENTS_DIR` override each) |
+| `CACHE_DIR` | `<tmp>/presto-cache` | File cache shared by server processes |
+| `LOG_LEVEL` | `INFO` | Root log level |
+
+Container-only variables (`PORT`, `WEB_WORKERS`, `SSL_CERTFILE`, ...) are listed in `docs/DEPLOYMENT.md`.
 
 ## Commands
 
@@ -74,11 +81,20 @@ python manage.py ensure_defaults
 
 ## Web UI
 
-Server-rendered Django templates with htmx and Alpine.js (no build step). Sign in at `/login` with a local, LDAP or single sign-on (OIDC) account. Pages keep their v3 URLs; pages not yet rebuilt show a placeholder with the same access rules. See `docs/UI_CONVENTIONS.md`.
+Server-rendered Django templates with htmx and Alpine.js (no build step). Sign in at `/login` with a local, LDAP or single sign-on (OIDC) account. Pages keep their v3 URLs. See `docs/UI_CONVENTIONS.md`.
 
 ## API
 
 The REST API lives at `/api/` with the same paths, payloads and roles as v3. See `docs/API_CONVENTIONS.md`. Obtain a token with `POST /api/auth/login` and send `Authorization: Bearer <token>`.
+
+## Docker
+
+Build and run from the repository root (`Dockerfile`, `docker-compose.yml`, `nginx.conf`). See `docs/DEPLOYMENT.md`.
+
+```bash
+docker build -t presto .
+docker run -p 8000:8000 -v presto_data:/app/data presto     # http://localhost:8000, admin/admin
+```
 
 ## Tests
 

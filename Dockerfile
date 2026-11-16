@@ -1,116 +1,76 @@
-# Test Effort Estimation Tool — Multi-stage Docker build
-# Builds Python backend + Streamlit frontend + NiceGUI frontend in a single image.
+# PRESTO v4 (Django) — single image: web app (gunicorn) + Redmine sync scheduler.
 #
-# Build:  docker build -t estimation-tool .
-# Run:    docker run -p 8000:8000 -p 8501:8501 -p 8502:8502 estimation-tool
+# Build:  docker build -t presto .
+#         docker build --build-arg BASE_IMAGE=python:3.12-slim -t presto .   # outside the corporate network
+# Run:    docker run -p 8000:8000 -v presto_data:/app/data presto
+#         docker run presto scheduler        # Redmine polling loop
+#         docker run presto manage <command> # any Django management command
 #
-# Full rebuild (when base image or system deps change):
-#   docker build --target base -t estimation-tool-base .
-#   docker build -t estimation-tool .
+# See v4/docs/DEPLOYMENT.md for environment variables, compose and upgrades.
+
+ARG BASE_IMAGE=i2j6hub1vt001.corp.idemia.com/library/python:3.12-slim
 
 # ── Stage 1: base — system deps + Python packages ────────────────
-FROM i2j6hub1vt001.corp.idemia.com/library/python:3.12-slim AS base
+FROM ${BASE_IMAGE} AS base
 
-# System dependencies required by some Python packages (e.g. cryptography, lxml)
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    gcc \
-    libffi-dev \
-    && rm -rf /var/lib/apt/lists/*
+# Compiler for packages without a binary wheel on the base image. All current
+# dependencies ship wheels for CPython 3.12 / glibc, so pass BUILD_DEPS="" to skip.
+ARG BUILD_DEPS="gcc libffi-dev"
+RUN if [ -n "$BUILD_DEPS" ]; then \
+        apt-get update && apt-get install -y --no-install-recommends $BUILD_DEPS \
+        && rm -rf /var/lib/apt/lists/*; \
+    fi
 
 WORKDIR /app
 
 # Corp PyPI mirror (Nexus). Use the HOSTNAME in the URL so the reverse proxy
-# routes to the Nexus vhost (a bare-IP request hits the wrong vhost and returns
-# an empty index -> "No matching distribution"). The build env can't resolve the
-# hostname via DNS, so the Jenkins build maps it to the IP with `--add-host`.
-# PIP_TRUSTED_HOST skips TLS verification against the internal CA.
+# routes to the Nexus vhost; the Jenkins build maps it to the IP with
+# `--add-host`. PIP_TRUSTED_HOST skips TLS verification against the internal CA.
+# Override both build args (or pass empty values) to use pypi.org.
 ARG PIP_INDEX_URL=https://i2j6nexus2v0001.corp.idemia.com/repository/pypi-group/simple
 ARG PIP_TRUSTED_HOST=i2j6nexus2v0001.corp.idemia.com
 ENV PIP_INDEX_URL=${PIP_INDEX_URL} \
-    PIP_TRUSTED_HOST=${PIP_TRUSTED_HOST}
+    PIP_TRUSTED_HOST=${PIP_TRUSTED_HOST} \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
 
-# Install Python dependencies from the backend project, Streamlit, and NiceGUI.
-# Copying only pyproject.toml / requirements.txt first lets Docker cache this
-# layer when only application code changes.
-COPY backend/pyproject.toml backend/
-COPY frontend_nicegui/requirements.txt frontend_nicegui/
-# Install the [dev] extra (pytest, etc.) at BUILD time so the CI test stage can
-# run the suite offline. The staging host has no PyPI access at `docker run`
-# time, so installing test deps there fails on name resolution.
-RUN mkdir -p backend/src && touch backend/src/__init__.py \
-    && pip install --no-cache-dir "./backend[dev]" streamlit==1.58.0 \
-    && pip install --no-cache-dir -r frontend_nicegui/requirements.txt
+# Dependencies first (cached unless pyproject.toml changes). The dev extra
+# (pytest...) is installed so the CI test stage can run offline in the image.
+COPY v4/pyproject.toml ./
+RUN mkdir -p presto apps engine && touch presto/__init__.py apps/__init__.py engine/__init__.py \
+    && pip install --no-cache-dir ".[dev,mysql]" \
+    && pip uninstall -y presto \
+    && rm -rf presto apps engine
 
-# ── Stage 2: app — source code + runtime config ──────────────────
+# ── Stage 2: app — source code + static files ────────────────────
 FROM base AS app
 
 WORKDIR /app
+COPY v4/ ./
+COPY data/seed_data.json ./seed_data.json
+COPY v4/docker/entrypoint.sh v4/docker/healthcheck.py /usr/local/bin/
+RUN chmod +x /usr/local/bin/entrypoint.sh \
+    && ln -sf /usr/local/bin/entrypoint.sh /app/entrypoint.sh \
+    && mkdir -p /app/data \
+    && DJANGO_ALLOW_INSECURE_KEY=1 python manage.py collectstatic --noinput -v0
 
-# Copy application source after dependencies are installed to maximise cache hits.
-COPY backend/ ./backend/
-COPY frontend_web/ ./frontend_web/
-COPY frontend_nicegui/ ./frontend_nicegui/
-COPY data/seed_data.json ./data/
-
-# Ensure the runtime data directory exists (SQLite file is written here).
-RUN mkdir -p /app/data
-
-# Copy Streamlit config
-COPY .streamlit/ ./.streamlit/
-
-# Default API_URL for frontends to reach the backend inside the container.
-ENV API_URL=http://localhost:8000/api
+# Runtime defaults (override in compose / docker run).
+ENV DB_PATH=/app/data/estimation.db \
+    MEDIA_ROOT=/app/data \
+    SEED_DATA_PATH=/app/seed_data.json \
+    PORT=8000
 
 # Build-time version label. CI passes the Jenkins APP_VERSION parameter here
-# (falling back to the git short SHA); the app surfaces it in the sidebar.
+# (falling back to the git short SHA); the app shows it in the sidebar footer.
 ARG APP_VERSION=""
 ENV APP_VERSION=${APP_VERSION}
 
-# Entrypoint: starts FastAPI backend, Streamlit frontend, and NiceGUI frontend
-# concurrently. The script uses "wait -n" to exit as soon as any process dies,
-# which allows Docker to detect failures and restart the container when
-# restart: unless-stopped is configured.
-RUN printf '%s\n' \
-    '#!/bin/bash' \
-    'set -e' \
-    '' \
-    'echo "Starting Test Effort Estimation Tool..."' \
-    '' \
-    '# Start FastAPI backend' \
-    'cd /app/backend' \
-    'uvicorn src.api.app:app --host 0.0.0.0 --port 8000 &' \
-    'BACKEND_PID=$!' \
-    '' \
-    '# Start Streamlit frontend' \
-    'cd /app' \
-    'streamlit run frontend_web/app.py \' \
-    '    --server.port 8501 \' \
-    '    --server.address 0.0.0.0 \' \
-    '    --server.headless true \' \
-    '    --browser.gatherUsageStats false &' \
-    'STREAMLIT_PID=$!' \
-    '' \
-    '# Start NiceGUI frontend' \
-    'cd /app' \
-    'python frontend_nicegui/app.py &' \
-    'NICEGUI_PID=$!' \
-    '' \
-    '# Exit when any process terminates' \
-    'wait -n $BACKEND_PID $STREAMLIT_PID $NICEGUI_PID' \
-    'exit $?' \
-    > /app/entrypoint.sh && chmod +x /app/entrypoint.sh
-
-# FastAPI REST API
+VOLUME ["/app/data"]
 EXPOSE 8000
-# Streamlit web UI
-EXPOSE 8501
-# NiceGUI web UI (recommended)
-EXPOSE 8502
 
-# Lightweight health check against the unauthenticated healthcheck endpoint.
-HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
-    CMD python -c \
-        "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/healthcheck')" \
-        || exit 1
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+    CMD python /usr/local/bin/healthcheck.py || exit 1
 
-ENTRYPOINT ["/app/entrypoint.sh"]
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+CMD ["web"]
