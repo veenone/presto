@@ -1,3 +1,6 @@
+# The v4 image only needs v4/ and data/seed_data.json (see Dockerfile).
+# Everything else is excluded to keep the build context small.
+
 # Git
 .git
 .gitignore
@@ -9,21 +12,21 @@
 *.swo
 
 # Python build / cache artefacts
-__pycache__
-*.pyc
-*.pyo
-.pytest_cache
-.mypy_cache
-.ruff_cache
-*.egg-info
+**/__pycache__
+**/*.pyc
+**/*.pyo
+**/.pytest_cache
+**/.mypy_cache
+**/.ruff_cache
+**/*.egg-info
 dist
 build
 
-# Local dev artefacts (keep them out of the agent build context)
+# Local dev artefacts
 .venv
 .venv2
 venv
-node_modules
+**/node_modules
 htmlcov
 .coverage
 .coverage.*
@@ -34,16 +37,21 @@ htmlcov
 .mcp.json
 sample
 
-# Runtime database (created inside the container at runtime)
-data/estimation.db
-
-# Desktop frontend (not needed in the Docker image)
+# v3 code (removed in Phase 8)
+backend/
+frontend_nicegui/
+frontend_web/
 frontend_desktop/
+api_spec/
 
-# Documentation (keep SPEC.md, drop everything else)
-*.md
-!SPEC.md
-SPEC.docx
+# Documentation and screenshots
+docs/
+
+# Runtime data: only the seed file goes into the image
+data/*
+!data/seed_data.json
+v4/data/
+v4/staticfiles/
 
 # TLS certificates (mounted at runtime, not baked into image)
 certs/
@@ -51,3 +59,4 @@ certs/
 # Environment files (never bake secrets into the image)
 .env
 .env.*
+**/.env
